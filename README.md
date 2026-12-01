@@ -7,6 +7,19 @@ The API owns the ledger: wallets in KHR/USD, transactions and transfers,
 categories, budgets, savings goals, recurring rules, an in-app notification
 inbox, FX rates, and JWT auth with email password reset.
 
+## Security and concurrency upgrade
+
+Apply migration `0008_single-use-password-reset` before starting this version
+(the Docker startup migrator does this automatically). Reset links now contain
+random, 15-minute, single-use challenges; only SHA-256 digests are stored. Older
+JWT reset links are invalid after the upgrade; request a new link. Issuing a
+new link or changing the password invalidates outstanding reset challenges.
+
+Access JWTs carry `purpose: access`. Existing clients can rotate a legacy
+refresh token for a new access JWT; refresh-token consumption and replacement
+commit together. Password reset/change revokes refresh sessions; existing
+access tokens still last until their normal expiry.
+
 ## Requirements
 
 - Node 20+
@@ -30,6 +43,25 @@ The dev port is **3010**, not 3000 — the sibling Apsara Talent services own
 
 Health check: `GET /api/v1/health`. Swagger is at `/docs` in development
 (set `SWAGGER_ENABLED=true` to expose it in production).
+
+## Google and Telegram sign-in
+
+Apply the database migrations with `npm run db:migrate`. Set
+`SOCIAL_OAUTH_REDIRECT_URI` to the public HTTPS URL ending in
+`/api/v1/auth/social/callback`, and register that exact URL with each provider.
+
+- **Google** — Create a Web application OAuth client in Google Cloud and set
+  `GOOGLE_OAUTH_CLIENT_ID` and `GOOGLE_OAUTH_CLIENT_SECRET`.
+  [Google OpenID Connect setup](https://developers.google.com/identity/openid-connect/openid-connect#appsetup)
+- **Telegram** — Configure the bot's Web Login settings in BotFather. Keep
+  the default RS256 signing algorithm and set `TELEGRAM_OAUTH_CLIENT_ID` and
+  `TELEGRAM_OAUTH_CLIENT_SECRET` from the Web Login settings.
+  [Telegram Login setup](https://core.telegram.org/bots/telegram-login)
+
+The API advertises each configured provider to the mobile app. Social accounts
+use the provider's stable account identifier. If a verified Google email already
+belongs to a wallet, the user signs in with their original method. Telegram
+accounts work without an email address.
 
 ## Configuration
 

@@ -1,11 +1,16 @@
 import {
+  BadRequestException,
   Body,
   Controller,
   Delete,
   Get,
+  Header,
   HttpCode,
   Patch,
   Post,
+  Query,
+  Redirect,
+  UnauthorizedException,
   UseGuards,
 } from '@nestjs/common';
 import { ApiBearerAuth, ApiOperation, ApiTags } from '@nestjs/swagger';
@@ -23,6 +28,11 @@ import { ResetPasswordDTO } from './dtos/reset-password.dto';
 import { DeleteAccountDTO } from './dtos/delete-account.dto';
 import { ChangePasswordDTO } from './dtos/change-password.dto';
 import {
+  SocialAuthCompleteDTO,
+  SocialAuthStartDTO,
+} from './dtos/social-auth.dto';
+import { SocialAuthService } from './social-auth.service';
+import {
   IAuthTokens,
   IForgotPasswordResponse,
   IAuthController,
@@ -32,7 +42,10 @@ import {
 @ApiTags('auth')
 @Controller('auth')
 export class AuthController implements IAuthController {
-  constructor(private readonly authService: AuthService) {}
+  constructor(
+    private readonly authService: AuthService,
+    private readonly socialAuth: SocialAuthService,
+  ) {}
 
   @Post('register')
   @UseGuards(ThrottlerGuard)
@@ -49,6 +62,43 @@ export class AuthController implements IAuthController {
   @ApiOperation({ summary: 'Authenticate and return a token pair' })
   async login(@Body() loginDTO: LoginDTO): Promise<IAuthTokens> {
     return this.authService.login(loginDTO);
+  }
+
+  @Get('social/providers')
+  socialProviders() {
+    return { providers: this.socialAuth.enabledProviders() };
+  }
+
+  @Post('social/start')
+  @HttpCode(200)
+  @UseGuards(ThrottlerGuard)
+  @Throttle({ default: { limit: 20, ttl: 60_000 } })
+  @Header('Cache-Control', 'no-store')
+  startSocial(@Body() dto: SocialAuthStartDTO) {
+    return this.socialAuth.start(dto);
+  }
+
+  @Get('social/callback')
+  @Redirect()
+  @Header('Cache-Control', 'no-store')
+  @Header('Referrer-Policy', 'no-referrer')
+  async socialCallback(
+    @Query('state') state: unknown,
+    @Query('code') code: unknown,
+    @Query('error') error: unknown,
+  ) {
+    return { url: await this.socialAuth.callback(state, code, error) };
+  }
+
+  @Post('social/complete')
+  @HttpCode(200)
+  @UseGuards(ThrottlerGuard)
+  @Throttle({ default: { limit: 20, ttl: 60_000 } })
+  @Header('Cache-Control', 'no-store')
+  async completeSocial(
+    @Body() dto: SocialAuthCompleteDTO,
+  ): Promise<IAuthTokens> {
+    return this.authService.loginSocial(await this.socialAuth.complete(dto));
   }
 
   @Post('refresh')
@@ -130,5 +180,25 @@ export class AuthController implements IAuthController {
     @Body() dto: DeleteAccountDTO,
   ): Promise<ISuccessResponse> {
     return this.authService.deleteAccount(user.id, dto.password);
+  }
+
+  @Delete('me/social')
+  @UseGuards(JwtAuthGuard, ThrottlerGuard)
+  @Throttle({ default: { limit: 10, ttl: 60_000 } })
+  @ApiBearerAuth()
+  async deleteSocialAccount(
+    @CurrentUser() user: IAuthUser,
+    @Body() dto: SocialAuthCompleteDTO,
+  ): Promise<ISuccessResponse> {
+    const identity = await this.socialAuth
+      .complete(dto)
+      .catch((error: unknown) => {
+        // Keep the bearer session when the separate provider proof is invalid.
+        if (error instanceof UnauthorizedException) {
+          throw new BadRequestException('Invalid or expired social sign-in');
+        }
+        throw error;
+      });
+    return this.authService.deleteAccount(user.id, identity);
   }
 }

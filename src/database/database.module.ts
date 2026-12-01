@@ -1,4 +1,9 @@
-import { Global, Module } from '@nestjs/common';
+import {
+  Global,
+  Injectable,
+  Module,
+  OnApplicationShutdown,
+} from '@nestjs/common';
 import { ConfigModule, ConfigService } from '@nestjs/config';
 import { drizzle } from 'drizzle-orm/node-postgres';
 import { createPool } from './pool';
@@ -8,16 +13,29 @@ import { DRIZZLE, DrizzleDB, DrizzleTx } from './types/drizzle.type';
 export { DRIZZLE };
 export type { DrizzleDB, DrizzleTx };
 
+@Injectable()
+class DatabaseConnection implements OnApplicationShutdown {
+  readonly pool: ReturnType<typeof createPool>;
+
+  constructor(config: ConfigService) {
+    this.pool = createPool(config.getOrThrow<string>('DATABASE_URL'));
+  }
+
+  async onApplicationShutdown() {
+    await this.pool.end();
+  }
+}
+
 @Global()
 @Module({
   imports: [ConfigModule],
   providers: [
+    DatabaseConnection,
     {
       provide: DRIZZLE,
-      inject: [ConfigService],
-      useFactory: (config: ConfigService): DrizzleDB => {
-        const pool = createPool(config.getOrThrow<string>('DATABASE_URL'));
-        return drizzle(pool, { schema, casing: 'snake_case' });
+      inject: [DatabaseConnection],
+      useFactory: (connection: DatabaseConnection): DrizzleDB => {
+        return drizzle(connection.pool, { schema, casing: 'snake_case' });
       },
     },
   ],
