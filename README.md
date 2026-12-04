@@ -1,11 +1,49 @@
-# Apsara Wallet API
+<div align="center">
 
-Backend for [Apsara Wallet](../Apsara-Wallet-Mobile), a personal finance app
-for Cambodia. NestJS + Postgres (Drizzle ORM), served under `/api/v1`.
+# Apsara Wallet — API
 
-The API owns the ledger: wallets in KHR/USD, transactions and transfers,
-categories, budgets, savings goals, recurring rules, an in-app notification
-inbox, FX rates, and JWT auth with email password reset.
+**The backend for Apsara Wallet, a personal finance app built for Cambodia with dual-currency (KHR/USD) support.**
+
+![TypeScript](https://img.shields.io/badge/TypeScript-3178C6?style=for-the-badge&logo=typescript&logoColor=white)
+![NestJS](https://img.shields.io/badge/NestJS-E0234E?style=for-the-badge&logo=nestjs&logoColor=white)
+![PostgreSQL](https://img.shields.io/badge/PostgreSQL-4169E1?style=for-the-badge&logo=postgresql&logoColor=white)
+![Drizzle ORM](https://img.shields.io/badge/Drizzle_ORM-C5F74F?style=for-the-badge&logo=drizzle&logoColor=white)
+![Docker](https://img.shields.io/badge/Docker-2496ED?style=for-the-badge&logo=docker&logoColor=white)
+![Firebase](https://img.shields.io/badge/Firebase-FFCA28?style=for-the-badge&logo=firebase&logoColor=white)
+
+</div>
+
+---
+
+## Overview
+
+Apsara Wallet API is the NestJS backend for [Apsara Wallet](https://github.com/RithyBondeth/Apsara-Wallet-Mobile). It owns the ledger: wallets in KHR and USD, transactions and transfers, categories, budgets, savings goals, recurring rules, an in-app notification inbox, exchange rates, and JWT authentication with email password reset. All routes are served under `/api/v1`.
+
+## Features
+
+- **Multi-currency wallets** (KHR and USD) that can be reordered.
+- **Ledger:** transactions and balance-safe wallet-to-wallet transfers.
+- **Categories, budgets with alert thresholds, and savings goals** with an add-funds flow.
+- **Recurring transactions** materialized by an hourly scheduler, with catch-up and a cap.
+- **Notifications:** an in-app inbox with read state, device tokens, and Firebase Cloud Messaging push.
+- **KHR/USD exchange rates.**
+- **Authentication:** register, login, refresh, logout, profile, change password, password reset (Resend email), and account deletion.
+- **Feedback** collection and health checks.
+- **Hardening:** request validation, rate limiting, and per-user tenant isolation, all enforced by e2e tests.
+- **Swagger docs** in development.
+
+## Tech Stack
+
+| Area | Technology |
+| --- | --- |
+| Framework | NestJS |
+| Language | TypeScript |
+| Database | PostgreSQL 16, Drizzle ORM |
+| Authentication | JWT (access and refresh tokens) |
+| Notifications | Firebase Cloud Messaging |
+| Email | Resend |
+| Testing | Jest (unit and e2e) |
+| Deployment | Docker, Railway, GitHub Actions CI |
 
 Ledger amounts and balances are authoritative in whole KHR. Mobile USD entry
 uses the same best-known rate as its display (live, cached, then 4,100 fallback);
@@ -50,6 +88,8 @@ locks before releasing them; it verifies these financial and auth invariants.
 ## Run it locally
 
 ```bash
+git clone https://github.com/RithyBondeth/Apsara-Wallet-API.git
+cd Apsara-Wallet-API
 cp .env.example .env      # defaults work as-is for local dev
 npm install
 npm run docker:up         # Postgres 16 on localhost:5432
@@ -178,6 +218,18 @@ the one-time project setup, required variables and secret generation.
 
 ## Related
 
-- [Apsara-Wallet-Mobile](../Apsara-Wallet-Mobile) — the Flutter app
-- [Apsara-Wallet-Web](../Apsara-Wallet-Web) — marketing site and the store
+- [Apsara-Wallet-Mobile](https://github.com/RithyBondeth/Apsara-Wallet-Mobile) — the Flutter app
+- [Apsara-Wallet-Web](https://github.com/RithyBondeth/Apsara-Wallet-Web) — marketing site and the store
   compliance pages (`/privacy`, `/terms`, `/delete-account`, `/support`)
+
+## Author
+
+**Rithy Bondeth** — Full Stack Developer & AI Engineer
+
+[![Portfolio](https://img.shields.io/badge/Portfolio-0A0A0A?style=for-the-badge&logo=vercel&logoColor=white)](https://bondeth.dev)
+[![GitHub](https://img.shields.io/badge/GitHub-181717?style=for-the-badge&logo=github&logoColor=white)](https://github.com/RithyBondeth)
+[![LinkedIn](https://img.shields.io/badge/LinkedIn-0A66C2?style=for-the-badge&logo=linkedin&logoColor=white)](https://www.linkedin.com/in/rithy-bondeth-484073282/)
+
+## License
+
+Distributed under the MIT License. See [`LICENSE`](LICENSE) for details.
