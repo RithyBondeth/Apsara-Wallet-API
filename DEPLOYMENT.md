@@ -59,28 +59,25 @@ land in git. Only `plan` is read-only; review it before every `apply`.
    (`RESEND_API_KEY`, `FIREBASE_SERVICE_ACCOUNT`, `CORS_ORIGINS`,
    `SWAGGER_ENABLED`) are documented in `.env.example`.
 
-   **Password reset needs email in production.** Without `RESEND_API_KEY`
-   the API only returns the reset token in the dev response, and the
-   mobile app's "Forgot password" shows the generic "check your email"
-   message with nothing behind it. Set:
+   **Password reset needs email in production.** The API returns a temporary
+   service error for reset requests until `RESEND_API_KEY` is configured.
+   Use a verified sender:
 
    ```
    RESEND_API_KEY=re_…
    RESEND_FROM=Apsara Wallet <noreply@yourdomain.com>   # a verified sender
    ```
 
-   Leave `PASSWORD_RESET_URL` unset until the website's Universal Links /
-   App Links verify (it needs your Apple Team ID and Android signing
-   fingerprint — see the web repo's `.env.example`). The default
-   `apsarawallet://reset-password?token=` opens the app directly on any
-   install. Once verification is live, switch to
+   The production reset URL defaults to:
 
    ```
    PASSWORD_RESET_URL=https://wallet.apsara.social/reset-password?token=
    ```
 
-   which mail clients trust more and which falls back to the website's
-   reset page when the app is not installed. The app accepts both forms.
+   Publish the website's association files with the Apple Team ID and
+   Play App Signing SHA-256 (see the web repo's `.env.example`) so the link
+   opens directly in the app. Until the files verify, the HTTPS link opens
+   the website, where users can tap **Open in Apsara Wallet**.
 
 4. **Generate the public domain**
 

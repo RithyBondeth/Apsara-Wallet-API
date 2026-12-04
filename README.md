@@ -7,6 +7,20 @@ The API owns the ledger: wallets in KHR/USD, transactions and transfers,
 categories, budgets, savings goals, recurring rules, an in-app notification
 inbox, FX rates, and JWT auth with email password reset.
 
+Ledger amounts and balances are authoritative in whole KHR. Mobile USD entry
+uses the same best-known rate as its display (live, cached, then 4,100 fallback);
+USD figures are current equivalents, not preserved original-dollar amounts.
+`/wallets/summary` derives USD from KHR and includes its `khrPerUsd` rate. The
+stored `wallets.balanceUsd` column is legacy; clients should derive USD from
+`balanceKhr`, not treat that column as a second ledger.
+
+Monthly budgets and alerts use the **Asia/Phnom_Penh** calendar (UTC+07), with
+half-open UTC bounds. For example, November starts on October 31 at 17:00 UTC.
+
+Monthly recurring rules also use the Cambodia calendar. Migration
+`0010_recurring-anchor-day` initializes existing rules from their saved next
+due date. To correct an already shifted rule, edit its next due date in the app.
+
 ## Security and concurrency upgrade
 
 Apply migration `0008_single-use-password-reset` before starting this version
@@ -19,6 +33,13 @@ Access JWTs carry `purpose: access`. Existing clients can rotate a legacy
 refresh token for a new access JWT; refresh-token consumption and replacement
 commit together. Password reset/change revokes refresh sessions; existing
 access tokens still last until their normal expiry.
+
+Transaction edit/delete reads are locked inside the balance transaction.
+Transfers lock their wallets in UUID order before checking available funds.
+Every recurring runner re-reads each due rule under a row lock, including app
+launches, so the scheduler advisory lock is no longer the only duplicate guard.
+The HTTP regression suite forces competing requests to wait on actual Postgres
+locks before releasing them; it verifies these financial and auth invariants.
 
 ## Requirements
 

@@ -1,4 +1,8 @@
 import {
+  reportingMonth,
+  reportingMonthRange,
+} from '../../common/reporting-period';
+import {
   BadRequestException,
   Inject,
   Injectable,
@@ -15,21 +19,6 @@ import type {
   ISuccessResponse,
 } from '../../common/interfaces/controllers/budgets.interface';
 
-/** Current calendar month as "YYYY-MM" (UTC). */
-function currentMonth(): string {
-  const now = new Date();
-  return `${now.getUTCFullYear()}-${String(now.getUTCMonth() + 1).padStart(2, '0')}`;
-}
-
-/** Half-open UTC range [start, end) for a "YYYY-MM" month label. */
-function monthRange(month: string): { start: Date; end: Date } {
-  const [year, m] = month.split('-').map(Number);
-  return {
-    start: new Date(Date.UTC(year, m - 1, 1)),
-    end: new Date(Date.UTC(year, m, 1)),
-  };
-}
-
 @Injectable()
 export class BudgetsService {
   constructor(@Inject(DRIZZLE) private readonly db: DrizzleDB) {}
@@ -39,8 +28,8 @@ export class BudgetsService {
    * live from the ledger (expenses in that category during the month).
    */
   async list(userId: string, month?: string): Promise<IMonthBudgets> {
-    const m = month ?? currentMonth();
-    const { start, end } = monthRange(m);
+    const m = month ?? reportingMonth();
+    const { start, end } = reportingMonthRange(m);
 
     const [rows, spentRows] = await Promise.all([
       this.db

@@ -6,6 +6,10 @@ import {
   NotFoundException,
 } from '@nestjs/common';
 import { and, asc, eq, isNull, lte, or, sql } from 'drizzle-orm';
+import {
+  CAMBODIA_OFFSET_MS,
+  reportingDate,
+} from '../../common/reporting-period';
 import { DRIZZLE } from '../../database/database.module';
 import type { DrizzleDB } from '../../database/database.module';
 import {
@@ -32,29 +36,21 @@ const MAX_CATCHUP = 120;
  */
 const RUN_LOCK_KEY = 84822917;
 
-/** The occurrence after [due] for a given frequency (UTC). */
-export function nextOccurrence(due: Date, frequency: string): Date {
+/** Preserves the scheduled day across short months on the Cambodia calendar. */
+export function nextOccurrence(
+  due: Date,
+  frequency: string,
+  anchorDay = reportingDate(due).getUTCDate(),
+): Date {
   if (frequency === 'weekly') {
     return new Date(due.getTime() + 7 * 24 * 60 * 60 * 1000);
   }
-  // monthly: same day next month, clamped to that month's last day
-  // (e.g. Jan 31 → Feb 28) so the anchor day never drifts forward.
-  const day = due.getUTCDate();
-  const target = new Date(
-    Date.UTC(
-      due.getUTCFullYear(),
-      due.getUTCMonth() + 1,
-      1,
-      due.getUTCHours(),
-      due.getUTCMinutes(),
-      due.getUTCSeconds(),
-    ),
-  );
-  const lastDay = new Date(
-    Date.UTC(target.getUTCFullYear(), target.getUTCMonth() + 1, 0),
-  ).getUTCDate();
-  target.setUTCDate(Math.min(day, lastDay));
-  return target;
+  const local = reportingDate(due);
+  const month = local.getUTCMonth();
+  const lastDay = new Date(local);
+  lastDay.setUTCMonth(month + 2, 0);
+  local.setUTCMonth(month + 1, Math.min(anchorDay, lastDay.getUTCDate()));
+  return new Date(local.getTime() - CAMBODIA_OFFSET_MS);
 }
 
 @Injectable()
@@ -87,6 +83,7 @@ export class RecurringService {
   async create(userId: string, dto: CreateRecurringDto) {
     await this.assertWalletOwned(userId, dto.walletId);
     await this.assertCategoryUsable(userId, dto.categoryId);
+    const nextDue = new Date(dto.nextDue);
     const [row] = await this.db
       .insert(recurringRules)
       .values({
@@ -97,7 +94,8 @@ export class RecurringService {
         amountKhr: dto.amountKhr,
         type: dto.type,
         frequency: dto.frequency,
-        nextDue: new Date(dto.nextDue),
+        nextDue,
+        anchorDay: reportingDate(nextDue).getUTCDate(),
         note: dto.note,
       })
       .returning();
@@ -105,18 +103,26 @@ export class RecurringService {
   }
 
   async update(userId: string, id: string, dto: UpdateRecurringDto) {
-    await this.findOne(userId, id);
     if (dto.walletId) await this.assertWalletOwned(userId, dto.walletId);
     if (dto.categoryId) await this.assertCategoryUsable(userId, dto.categoryId);
+    const nextDue = dto.nextDue ? new Date(dto.nextDue) : undefined;
     const [row] = await this.db
       .update(recurringRules)
       .set({
         ...dto,
-        nextDue: dto.nextDue ? new Date(dto.nextDue) : undefined,
+        nextDue,
+        // Older clients echo nextDue even on edits that leave the schedule
+        // intact. Compare against the current row within the update.
+        anchorDay: nextDue
+          ? sql`case when ${recurringRules.nextDue} = ${nextDue.toISOString()}::timestamptz
+              then ${recurringRules.anchorDay}
+              else ${reportingDate(nextDue).getUTCDate()}::smallint end`
+          : undefined,
         updatedAt: new Date(),
       })
-      .where(eq(recurringRules.id, id))
+      .where(and(eq(recurringRules.id, id), eq(recurringRules.userId, userId)))
       .returning();
+    if (!row) throw new NotFoundException('Recurring rule not found');
     return row;
   }
 
@@ -241,8 +247,22 @@ export class RecurringService {
     let capped = false;
     const postedByUser: Record<string, number> = {};
 
-    for (const rule of due) {
+    for (const candidate of due) {
       await this.db.transaction(async (tx) => {
+        // All entry points (cron, app launch, multiple devices) re-read under
+        // the same row lock. Another runner may already have advanced it.
+        const [rule] = await tx
+          .select()
+          .from(recurringRules)
+          .where(
+            and(
+              eq(recurringRules.id, candidate.id),
+              eq(recurringRules.userId, candidate.userId),
+              lte(recurringRules.nextDue, now),
+            ),
+          )
+          .for('update');
+        if (!rule) return;
         let cursor = rule.nextDue;
         let delta = 0;
         let count = 0;
@@ -258,7 +278,7 @@ export class RecurringService {
             date: cursor,
           });
           delta += signedAmount(rule.type, rule.amountKhr);
-          cursor = nextOccurrence(cursor, rule.frequency);
+          cursor = nextOccurrence(cursor, rule.frequency, rule.anchorDay);
           count++;
         }
         if (count === MAX_CATCHUP && cursor <= now) capped = true;

@@ -81,7 +81,6 @@ describe('TransactionsService', () => {
         BadRequestException,
       );
       expect(fake.inserted(transactions)).toHaveLength(0);
-      expect(fake.transactions).toBe(0);
     });
 
     it('rejects a category that is neither system nor owned by the user', async () => {
@@ -208,7 +207,7 @@ describe('TransactionsService', () => {
         expect(notifications.emit).not.toHaveBeenCalled();
       });
 
-      it('looks at the transaction’s own month, as a half-open UTC range', async () => {
+      it('looks at the transaction’s own month, as a half-open Cambodia range', async () => {
         withBudget(700_000, 710_000);
 
         await service.create(USER, createDto({ amountKhr: 20_000 }));
@@ -221,8 +220,8 @@ describe('TransactionsService', () => {
           USER,
           CAT,
           'expense',
-          '2024-05-01T00:00:00.000Z',
-          '2024-06-01T00:00:00.000Z',
+          '2024-04-30T17:00:00.000Z',
+          '2024-05-31T17:00:00.000Z',
         ]);
       });
 
@@ -244,7 +243,7 @@ describe('TransactionsService', () => {
       await expect(
         service.update(USER, TX, { amountKhr: 1 }),
       ).rejects.toBeInstanceOf(NotFoundException);
-      expect(fake.transactions).toBe(0);
+      expect(fake.transactions).toBe(1);
     });
 
     it('reverses the old effect and applies the new one when amount changes', async () => {
@@ -320,7 +319,7 @@ describe('TransactionsService', () => {
         success: true,
       });
 
-      expect(fake.deleted(transactions)[0].params).toEqual([TX]);
+      expect(fake.deleted(transactions)[0].params).toEqual([TX, USER]);
       const [update] = fake.updated(wallets);
       expect(deltaOf(update)).toBe(20_000);
       expect(update.inTransaction).toBe(true);
@@ -339,7 +338,12 @@ describe('TransactionsService', () => {
 
   describe('listAllCategory', () => {
     it('paginates and reports totalPages from the count query', async () => {
-      fake.onSelect(transactions, [existingExpense]);
+      fake.onSelect(transactions, [
+        {
+          transaction: existingExpense,
+          cursorDate: '2024-05-20T09:00:00.000000Z',
+        },
+      ]);
       fake.onSelect(transactions, [{ total: 41 }]);
 
       const res = await service.listAllCategory(USER, {
@@ -353,10 +357,11 @@ describe('TransactionsService', () => {
         limit: 20,
         total: 41,
         totalPages: 3,
+        nextCursor: null,
       });
       const [rows] = fake.of('select', transactions);
       expect(rows.steps.find((s) => s.name === 'offset')?.args).toEqual([40]);
-      expect(rows.steps.find((s) => s.name === 'limit')?.args).toEqual([20]);
+      expect(rows.steps.find((s) => s.name === 'limit')?.args).toEqual([21]);
     });
 
     it('applies every filter the query carries', async () => {
@@ -369,7 +374,7 @@ describe('TransactionsService', () => {
         type: TransactionType.Expense,
         categoryId: CAT,
         walletId: WALLET,
-        from: '2024-05-01T00:00:00.000Z',
+        from: '2024-04-30T17:00:00.000Z',
         to: '2024-05-31T23:59:59.000Z',
       });
 
@@ -379,7 +384,7 @@ describe('TransactionsService', () => {
         'expense',
         CAT,
         WALLET,
-        '2024-05-01T00:00:00.000Z',
+        '2024-04-30T17:00:00.000Z',
         '2024-05-31T23:59:59.000Z',
       ]);
     });

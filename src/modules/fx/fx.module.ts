@@ -5,5 +5,6 @@ import { FxService } from './fx.service';
 @Module({
   controllers: [FxController],
   providers: [FxService],
+  exports: [FxService],
 })
 export class FxModule {}

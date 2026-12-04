@@ -35,4 +35,12 @@ export class CreateTransferDto {
   @IsString()
   @MaxLength(500)
   note?: string;
+
+  @ApiPropertyOptional({
+    format: 'uuid',
+    description: 'Stable ID for save retries',
+  })
+  @IsOptional()
+  @IsUUID()
+  requestId?: string;
 }
