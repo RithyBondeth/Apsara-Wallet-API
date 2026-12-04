@@ -3,9 +3,12 @@ import {
   uuid,
   text,
   bigint,
+  smallint,
   timestamp,
   index,
+  check,
 } from 'drizzle-orm/pg-core';
+import { sql } from 'drizzle-orm';
 import { users } from './users.schema';
 import { wallets } from './wallets.schema';
 import { categories } from './categories.schema';
@@ -29,6 +32,7 @@ export const recurringRules = pgTable(
     type: transactionTypeEnum().notNull(),
     frequency: recurrenceFrequencyEnum().notNull(),
     nextDue: timestamp({ withTimezone: true }).notNull(),
+    anchorDay: smallint().notNull(),
     note: text(),
     createdAt: timestamp({ withTimezone: true }).notNull().defaultNow(),
     updatedAt: timestamp({ withTimezone: true }).notNull().defaultNow(),
@@ -36,6 +40,7 @@ export const recurringRules = pgTable(
   (t) => [
     index('recurring_next_due_idx').on(t.nextDue),
     index('recurring_user_idx').on(t.userId),
+    check('recurring_anchor_day_check', sql`${t.anchorDay} between 1 and 31`),
   ],
 );
 

@@ -41,6 +41,7 @@ export default defineRailway(() => {
       // Password-reset email. The sender's domain must be verified in Resend.
       RESEND_FROM: "Apsara Wallet <noreply@wallet.apsara.social>",
       RESEND_API_KEY: preserve(),
+      PASSWORD_RESET_URL: "https://wallet.apsara.social/reset-password?token=",
     },
   });
   return project("Apsara Wallet", {

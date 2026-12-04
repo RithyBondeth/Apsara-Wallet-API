@@ -1,3 +1,5 @@
+import { RecurrenceFrequency } from './dto/recurring.dto';
+import { TransactionType } from '../transactions/dto/transaction.dto';
 import { BadRequestException, NotFoundException } from '@nestjs/common';
 import {
   categories,
@@ -32,6 +34,7 @@ function rule(over: Partial<RecurringRule> = {}): RecurringRule {
     type: 'expense',
     frequency: 'monthly',
     nextDue: new Date('2024-06-05T00:00:00.000Z'),
+    anchorDay: 5,
     note: null,
     createdAt: new Date('2024-01-01T00:00:00.000Z'),
     updatedAt: new Date('2024-01-01T00:00:00.000Z'),
@@ -79,6 +82,12 @@ describe('nextOccurrence', () => {
     );
   });
 
+  it('uses Cambodia calendar months for a rule due at midnight', () => {
+    expect(
+      nextOccurrence(at('2027-01-29T00:00:00+07:00'), 'monthly', 29),
+    ).toEqual(at('2027-02-28T00:00:00+07:00'));
+  });
+
   it('preserves the time of day', () => {
     expect(nextOccurrence(at('2024-05-20T17:45:10Z'), 'monthly')).toEqual(
       at('2024-06-20T17:45:10Z'),
@@ -91,6 +100,11 @@ describe('RecurringService', () => {
   let notifications: ReturnType<typeof fakeNotifications>;
   let service: RecurringService;
 
+  function queueDue(rows: unknown[]) {
+    fake.onSelect(recurringRules, rows);
+    for (const row of rows) fake.onSelect(recurringRules, [row]);
+  }
+
   beforeEach(() => {
     fake = new FakeDb();
     notifications = fakeNotifications();
@@ -102,7 +116,7 @@ describe('RecurringService', () => {
 
   describe('runDue', () => {
     it('does nothing when no rule is due', async () => {
-      fake.onSelect(recurringRules, []);
+      queueDue([]);
 
       await expect(service.runDue(USER, NOW)).resolves.toEqual({
         posted: 0,
@@ -114,7 +128,7 @@ describe('RecurringService', () => {
     });
 
     it('only asks for this user’s rules that are due as of the given instant', async () => {
-      fake.onSelect(recurringRules, []);
+      queueDue([]);
 
       await service.runDue(USER, NOW);
 
@@ -125,7 +139,7 @@ describe('RecurringService', () => {
     });
 
     it('posts one ledger entry for a rule that is due once', async () => {
-      fake.onSelect(recurringRules, [rule()]);
+      queueDue([rule()]);
 
       const res = await service.runDue(USER, NOW);
 
@@ -155,13 +169,14 @@ describe('RecurringService', () => {
 
     it('catches up every missed occurrence and moves the wallet once by the total', async () => {
       // Salary due on the 1st, last posted through March → April, May, June owed.
-      fake.onSelect(recurringRules, [
+      queueDue([
         rule({
           id: 'salary',
           title: 'Salary',
           type: 'income',
           amountKhr: 3_500_000,
           nextDue: new Date('2024-04-01T00:00:00.000Z'),
+          anchorDay: 1,
         }),
       ]);
 
@@ -192,9 +207,7 @@ describe('RecurringService', () => {
     it('is idempotent: a rule whose anchor is in the future posts nothing', async () => {
       // The query would not return it; but even if handed such a rule, the
       // loop guard must hold.
-      fake.onSelect(recurringRules, [
-        rule({ nextDue: new Date('2024-06-16T00:00:00.000Z') }),
-      ]);
+      queueDue([rule({ nextDue: new Date('2024-06-16T00:00:00.000Z') })]);
 
       const res = await service.runDue(USER, NOW);
 
@@ -206,7 +219,7 @@ describe('RecurringService', () => {
 
     it('caps catch-up at 120 occurrences per rule and reports it', async () => {
       // Weekly rule dormant for ~3 years: 150+ occurrences owed.
-      fake.onSelect(recurringRules, [
+      queueDue([
         rule({
           frequency: 'weekly',
           amountKhr: 10_000,
@@ -230,7 +243,7 @@ describe('RecurringService', () => {
     });
 
     it('runs each rule in its own transaction', async () => {
-      fake.onSelect(recurringRules, [
+      queueDue([
         rule({ id: 'r1' }),
         rule({ id: 'r2', title: 'Phone', amountKhr: 5_000 }),
       ]);
@@ -245,7 +258,7 @@ describe('RecurringService', () => {
     });
 
     it('does not let a notification failure fail the run', async () => {
-      fake.onSelect(recurringRules, [rule()]);
+      queueDue([rule()]);
       notifications.emit.mockRejectedValueOnce(new Error('FCM down'));
 
       await expect(service.runDue(USER, NOW)).resolves.toMatchObject({
@@ -256,7 +269,7 @@ describe('RecurringService', () => {
 
   describe('runDueAll', () => {
     it('posts across users and notifies each with their own count', async () => {
-      fake.onSelect(recurringRules, [
+      queueDue([
         rule({ id: 'a', userId: USER }),
         rule({
           id: 'b',
@@ -310,7 +323,7 @@ describe('RecurringService', () => {
 
     it('runs when it wins the lock', async () => {
       fake.onExecute({ rows: [{ locked: true }] });
-      fake.onSelect(recurringRules, [rule()]);
+      queueDue([rule()]);
 
       await expect(service.runDueAllIfLeader(NOW)).resolves.toEqual({
         posted: 1,
@@ -334,8 +347,8 @@ describe('RecurringService', () => {
       categoryId: CAT,
       title: 'House Rent',
       amountKhr: 400_000,
-      type: 'expense' as const,
-      frequency: 'monthly' as const,
+      type: TransactionType.Expense,
+      frequency: RecurrenceFrequency.Monthly,
       nextDue: '2024-07-05T00:00:00.000Z',
     };
 
@@ -358,19 +371,24 @@ describe('RecurringService', () => {
       expect(fake.inserted(recurringRules)[0]).toMatchObject({
         userId: USER,
         nextDue: new Date('2024-07-05T00:00:00.000Z'),
+        anchorDay: 5,
       });
     });
 
     it('update 404s for a rule the user does not own', async () => {
-      fake.onSelect(recurringRules, []);
+      fake.onUpdate(recurringRules, []);
 
       await expect(
         service.update(USER, 'rule-1', { amountKhr: 1 }),
       ).rejects.toBeInstanceOf(NotFoundException);
+      expect(fake.updated(recurringRules)[0].where.params).toEqual([
+        'rule-1',
+        USER,
+      ]);
     });
 
     it('remove deletes an owned rule by id', async () => {
-      fake.onSelect(recurringRules, [rule()]);
+      queueDue([rule()]);
 
       await expect(service.remove(USER, 'rule-1')).resolves.toEqual({
         success: true,

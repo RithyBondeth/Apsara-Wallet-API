@@ -4,20 +4,25 @@ import {
   Inject,
   Injectable,
   Logger,
+  ServiceUnavailableException,
   UnauthorizedException,
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { JwtService } from '@nestjs/jwt';
 import * as bcrypt from 'bcrypt';
-import { and, eq, gt } from 'drizzle-orm';
+import { createHash, randomBytes } from 'node:crypto';
+import { and, eq, gt, isNotNull } from 'drizzle-orm';
 import { DRIZZLE } from '../../database/database.module';
-import type { DrizzleDB } from '../../database/database.module';
+import type { DrizzleDB, DrizzleTx } from '../../database/database.module';
 import {
+  passwordResetTokens,
   recurringRules,
   refreshTokens,
   transactions,
   users,
 } from '../../database/schema';
+import type { SocialProvider } from '../../database/schema/users.schema';
+import type { SocialIdentity } from './social-auth.service';
 import { NotificationsService } from '../notifications/notifications.service';
 import {
   EmitNotification,
@@ -63,14 +68,24 @@ export class AuthService {
   }
 
   /** Signs an access token and a stored, rotatable refresh token. */
-  private async buildSession(userId: string, email: string) {
-    const payload: IJwtPayload = { sub: userId, email };
+  private async buildSession(
+    userId: string,
+    email: string | null,
+    db: DrizzleDB | DrizzleTx = this.db,
+    socialProvider: SocialProvider | null = null,
+  ) {
+    const payload: IJwtPayload = {
+      sub: userId,
+      email,
+      purpose: 'access',
+      ...(socialProvider ? { socialProvider } : {}),
+    };
     const accessToken = await this.jwt.signAsync(payload, {
       secret: this.configService.getOrThrow<string>('JWT_ACCESS_SECRET'),
       expiresIn: this.configService.getOrThrow<number>('JWT_ACCESS_TTL'),
     });
 
-    const [row] = await this.db
+    const [row] = await db
       .insert(refreshTokens)
       .values({
         userId,
@@ -80,13 +95,13 @@ export class AuthService {
       .returning({ id: refreshTokens.id });
 
     const refreshToken = await this.jwt.signAsync(
-      { ...payload, jti: row.id },
+      { ...payload, purpose: 'refresh', jti: row.id },
       {
         secret: this.configService.getOrThrow<string>('JWT_REFRESH_SECRET'),
         expiresIn: this.configService.getOrThrow<number>('JWT_REFRESH_TTL'),
       },
     );
-    await this.db
+    await db
       .update(refreshTokens)
       .set({ tokenHash: await bcrypt.hash(refreshToken, 10) })
       .where(eq(refreshTokens.id, row.id));
@@ -107,14 +122,6 @@ export class AuthService {
 
   /* =========================================== PUBLIC AUTH METHODS ============================================ */
   async register(dto: RegisterDTO): Promise<IAuthTokens> {
-    const [existing] = await this.db
-      .select({ id: users.id })
-      .from(users)
-      .where(eq(users.email, dto.email.toLowerCase()));
-    if (existing) {
-      throw new ConflictException('Email already registered');
-    }
-
     const passwordHash = await bcrypt.hash(dto.password, 12);
     const [user] = await this.db
       .insert(users)
@@ -124,21 +131,84 @@ export class AuthService {
         phone: dto.phone,
         passwordHash,
       })
+      .onConflictDoNothing({ target: users.email })
       .returning();
+    if (!user) throw new ConflictException('Email already registered');
 
     return this.buildSession(user.id, user.email);
   }
 
   async login(dto: LoginDTO): Promise<IAuthTokens> {
-    const [user] = await this.db
-      .select()
-      .from(users)
-      .where(eq(users.email, dto.email.toLowerCase()));
-    if (!user || !(await bcrypt.compare(dto.password, user.passwordHash))) {
-      throw new UnauthorizedException('Invalid email or password');
-    }
-    await this.notify(user.id, NotificationTemplates.newSignIn());
-    return this.buildSession(user.id, user.email);
+    const result = await this.db.transaction(async (tx) => {
+      // Serialize password verification/session creation with password reset.
+      const [user] = await tx
+        .select()
+        .from(users)
+        .where(eq(users.email, dto.email.toLowerCase()))
+        .for('update');
+      if (
+        !user?.passwordHash ||
+        !(await bcrypt.compare(dto.password, user.passwordHash))
+      ) {
+        throw new UnauthorizedException('Invalid email or password');
+      }
+      return {
+        userId: user.id,
+        tokens: await this.buildSession(user.id, user.email, tx),
+      };
+    });
+    await this.notify(result.userId, NotificationTemplates.newSignIn());
+    return result.tokens;
+  }
+
+  async loginSocial(identity: SocialIdentity): Promise<IAuthTokens> {
+    const result = await this.db.transaction(async (tx) => {
+      const identityMatch = and(
+        eq(users.socialProvider, identity.provider),
+        eq(users.socialSubject, identity.subject),
+      );
+      let [user] = await tx
+        .select()
+        .from(users)
+        .where(identityMatch)
+        .for('update');
+      if (!user) {
+        [user] = await tx
+          .insert(users)
+          .values({
+            email: identity.email,
+            emailVerified: identity.email !== null,
+            fullName: identity.fullName,
+            socialProvider: identity.provider,
+            socialSubject: identity.subject,
+          })
+          .onConflictDoNothing()
+          .returning();
+        if (!user) {
+          [user] = await tx
+            .select()
+            .from(users)
+            .where(identityMatch)
+            .for('update');
+          if (!user) {
+            throw new ConflictException(
+              'An account already uses this email. Sign in with your original method.',
+            );
+          }
+        }
+      }
+      return {
+        userId: user.id,
+        tokens: await this.buildSession(
+          user.id,
+          user.email,
+          tx,
+          identity.provider,
+        ),
+      };
+    });
+    await this.notify(result.userId, NotificationTemplates.newSignIn());
+    return result.tokens;
   }
 
   async refresh(refreshTokenDTO: RefreshTokenDTO): Promise<IAuthTokens> {
@@ -153,22 +223,49 @@ export class AuthService {
       throw new UnauthorizedException('Invalid refresh token');
     }
 
-    const [row] = await this.db
-      .select()
-      .from(refreshTokens)
-      .where(
-        and(
-          eq(refreshTokens.id, payload.jti),
-          gt(refreshTokens.expiresAt, new Date()),
-        ),
-      );
-    if (!row || !(await bcrypt.compare(rawToken, row.tokenHash))) {
+    // The refresh signing key is distinct. Accept old refresh tokens without a
+    // purpose during migration, but never a token with an incompatible purpose.
+    if (
+      !payload.jti ||
+      !payload.sub ||
+      (payload.purpose && payload.purpose !== 'refresh')
+    ) {
       throw new UnauthorizedException('Invalid refresh token');
     }
-
-    // Rotate: the presented token can never be reused.
-    await this.db.delete(refreshTokens).where(eq(refreshTokens.id, row.id));
-    return this.buildSession(payload.sub, payload.email);
+    return this.db.transaction(async (tx) => {
+      // Password reset/change takes this same lock before revoking sessions.
+      const [account] = await tx
+        .select({
+          id: users.id,
+          email: users.email,
+          socialProvider: users.socialProvider,
+        })
+        .from(users)
+        .where(eq(users.id, payload.sub))
+        .for('update');
+      if (!account) throw new UnauthorizedException('Invalid refresh token');
+      // DELETE RETURNING atomically claims this session. A concurrent request
+      // waits, then sees no row. Any later failure rolls the consumption back.
+      const [row] = await tx
+        .delete(refreshTokens)
+        .where(
+          and(
+            eq(refreshTokens.id, payload.jti),
+            eq(refreshTokens.userId, payload.sub),
+            gt(refreshTokens.expiresAt, new Date()),
+          ),
+        )
+        .returning();
+      if (!row || !(await bcrypt.compare(rawToken, row.tokenHash))) {
+        throw new UnauthorizedException('Invalid refresh token');
+      }
+      return this.buildSession(
+        account.id,
+        account.email,
+        tx,
+        account.socialProvider,
+      );
+    });
   }
 
   async logout(refreshTokenDTO: RefreshTokenDTO): Promise<ISuccessResponse> {
@@ -188,26 +285,46 @@ export class AuthService {
   }
 
   async forgotPassword(email: string): Promise<IForgotPasswordResponse> {
+    const isProd = this.configService.get('NODE_ENV') === 'production';
+    if (isProd && !this.emailService.enabled) {
+      throw new ServiceUnavailableException(
+        'Password reset is temporarily unavailable',
+      );
+    }
     const [user] = await this.db
       .select({ id: users.id, email: users.email })
       .from(users)
-      .where(eq(users.email, email.toLowerCase()));
+      .where(
+        and(
+          eq(users.email, email.toLowerCase()),
+          isNotNull(users.passwordHash),
+        ),
+      );
 
     let resetToken: string | undefined;
-    if (user) {
-      resetToken = await this.jwt.signAsync(
-        { sub: user.id, email: user.email, purpose: 'reset' },
-        {
-          secret: this.configService.getOrThrow<string>('JWT_ACCESS_SECRET'),
-          expiresIn: '15m',
-        },
-      );
-      // Fire the email (no-op if Resend isn't configured). Never blocks or
-      // fails the response — the message is identical either way.
+    if (user?.email) {
+      resetToken = randomBytes(32).toString('hex');
+      const tokenHash = createHash('sha256').update(resetToken).digest('hex');
+      await this.db.transaction(async (tx) => {
+        // Serialize issuance/reset for this account, including requests for
+        // different challenges. Issuing a new link invalidates older links.
+        await tx
+          .select({ id: users.id })
+          .from(users)
+          .where(eq(users.id, user.id))
+          .for('update');
+        await tx
+          .delete(passwordResetTokens)
+          .where(eq(passwordResetTokens.userId, user.id));
+        await tx.insert(passwordResetTokens).values({
+          userId: user.id,
+          tokenHash,
+          expiresAt: new Date(Date.now() + 15 * 60 * 1000),
+        });
+      });
       await this.emailService.sendPasswordReset(user.email, resetToken);
     }
 
-    const isProd = this.configService.get('NODE_ENV') === 'production';
     return {
       message:
         'If an account exists for that email, a password reset link has been sent.',
@@ -220,28 +337,49 @@ export class AuthService {
     token: string,
     newPassword: string,
   ): Promise<ISuccessResponse> {
-    let payload: { sub: string; purpose?: string };
-    try {
-      payload = await this.jwt.verifyAsync(token, {
-        secret: this.configService.getOrThrow<string>('JWT_ACCESS_SECRET'),
-      });
-    } catch {
-      throw new UnauthorizedException('Invalid or expired reset token');
-    }
-    if (payload.purpose !== 'reset') {
-      throw new UnauthorizedException('Invalid reset token');
-    }
-
+    const tokenHash = createHash('sha256').update(token).digest('hex');
     const passwordHash = await bcrypt.hash(newPassword, 12);
-    await this.db
-      .update(users)
-      .set({ passwordHash })
-      .where(eq(users.id, payload.sub));
-    // Revoke every existing session for safety.
-    await this.db
-      .delete(refreshTokens)
-      .where(eq(refreshTokens.userId, payload.sub));
-    await this.notify(payload.sub, NotificationTemplates.passwordChanged());
+    const userId = await this.db.transaction(async (tx) => {
+      const [challenge] = await tx
+        .select()
+        .from(passwordResetTokens)
+        .where(
+          and(
+            eq(passwordResetTokens.tokenHash, tokenHash),
+            gt(passwordResetTokens.expiresAt, new Date()),
+          ),
+        );
+      if (!challenge)
+        throw new UnauthorizedException('Invalid or expired reset token');
+      await tx
+        .select({ id: users.id })
+        .from(users)
+        .where(eq(users.id, challenge.userId))
+        .for('update');
+      const [consumed] = await tx
+        .delete(passwordResetTokens)
+        .where(
+          and(
+            eq(passwordResetTokens.id, challenge.id),
+            gt(passwordResetTokens.expiresAt, new Date()),
+          ),
+        )
+        .returning();
+      if (!consumed)
+        throw new UnauthorizedException('Invalid or expired reset token');
+      await tx
+        .update(users)
+        .set({ passwordHash, updatedAt: new Date() })
+        .where(eq(users.id, challenge.userId));
+      await tx
+        .delete(refreshTokens)
+        .where(eq(refreshTokens.userId, challenge.userId));
+      await tx
+        .delete(passwordResetTokens)
+        .where(eq(passwordResetTokens.userId, challenge.userId));
+      return challenge.userId;
+    });
+    await this.notify(userId, NotificationTemplates.passwordChanged());
     return { success: true };
   }
 
@@ -252,6 +390,7 @@ export class AuthService {
         email: users.email,
         fullName: users.fullName,
         phone: users.phone,
+        socialProvider: users.socialProvider,
         createdAt: users.createdAt,
       })
       .from(users)
@@ -285,52 +424,70 @@ export class AuthService {
     userId: string,
     dto: ChangePasswordDTO,
   ): Promise<ISuccessResponse> {
-    const [user] = await this.db
-      .select({ passwordHash: users.passwordHash })
-      .from(users)
-      .where(eq(users.id, userId));
-    if (!user) {
-      throw new UnauthorizedException('User not found');
-    }
-    if (!(await bcrypt.compare(dto.currentPassword, user.passwordHash))) {
-      // 400, not 401: the bearer is valid — the user typed the wrong
-      // password. A 401 here makes clients treat it as an expired session
-      // (the mobile app refreshed, retried, and signed the user out).
-      throw new BadRequestException('Incorrect current password');
-    }
-    if (dto.currentPassword === dto.newPassword) {
-      throw new BadRequestException(
-        'New password must differ from the current one',
-      );
-    }
+    await this.db.transaction(async (tx) => {
+      const [user] = await tx
+        .select({ passwordHash: users.passwordHash })
+        .from(users)
+        .where(eq(users.id, userId))
+        .for('update');
+      if (!user) {
+        throw new UnauthorizedException('User not found');
+      }
+      if (
+        !user.passwordHash ||
+        !(await bcrypt.compare(dto.currentPassword, user.passwordHash))
+      ) {
+        // 400, not 401: the bearer is valid — the user typed the wrong
+        // password. A 401 here makes clients treat it as an expired session
+        // (the mobile app refreshed, retried, and signed the user out).
+        throw new BadRequestException('Incorrect current password');
+      }
+      if (dto.currentPassword === dto.newPassword) {
+        throw new BadRequestException(
+          'New password must differ from the current one',
+        );
+      }
 
-    const passwordHash = await bcrypt.hash(dto.newPassword, 12);
-    await this.db
-      .update(users)
-      .set({ passwordHash, updatedAt: new Date() })
-      .where(eq(users.id, userId));
-    await this.db.delete(refreshTokens).where(eq(refreshTokens.userId, userId));
+      const passwordHash = await bcrypt.hash(dto.newPassword, 12);
+      await tx
+        .update(users)
+        .set({ passwordHash, updatedAt: new Date() })
+        .where(eq(users.id, userId));
+      await tx.delete(refreshTokens).where(eq(refreshTokens.userId, userId));
+      await tx
+        .delete(passwordResetTokens)
+        .where(eq(passwordResetTokens.userId, userId));
+    });
     await this.notify(userId, NotificationTemplates.passwordChanged());
     return { success: true };
   }
 
   async deleteAccount(
     userId: string,
-    password: string,
+    confirmation: string | SocialIdentity,
   ): Promise<ISuccessResponse> {
-    const [user] = await this.db
-      .select()
-      .from(users)
-      .where(eq(users.id, userId));
-    if (!user) {
-      throw new UnauthorizedException('User not found');
-    }
-    if (!(await bcrypt.compare(password, user.passwordHash))) {
-      // Same as change-password: a wrong confirmation is a 400, never a 401.
-      throw new BadRequestException('Incorrect password');
-    }
-
     await this.db.transaction(async (tx) => {
+      const [user] = await tx
+        .select()
+        .from(users)
+        .where(eq(users.id, userId))
+        .for('update');
+      if (!user) throw new UnauthorizedException('User not found');
+      if (typeof confirmation === 'string') {
+        if (
+          !user.passwordHash ||
+          !(await bcrypt.compare(confirmation, user.passwordHash))
+        ) {
+          throw new BadRequestException('Incorrect password');
+        }
+      } else if (
+        user.socialProvider !== confirmation.provider ||
+        user.socialSubject !== confirmation.subject
+      ) {
+        throw new BadRequestException(
+          'Confirm deletion with the same social account',
+        );
+      }
       await tx.delete(transactions).where(eq(transactions.userId, userId));
       await tx.delete(recurringRules).where(eq(recurringRules.userId, userId));
       await tx.delete(users).where(eq(users.id, userId));

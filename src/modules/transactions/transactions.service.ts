@@ -1,5 +1,10 @@
 import {
+  reportingMonth,
+  reportingMonthRange,
+} from '../../common/reporting-period';
+import {
   BadRequestException,
+  ConflictException,
   Inject,
   Injectable,
   Logger,
@@ -7,9 +12,11 @@ import {
 } from '@nestjs/common';
 import {
   and,
+  asc,
   count,
   desc,
   eq,
+  getTableColumns,
   gte,
   isNull,
   lt,
@@ -18,6 +25,8 @@ import {
   sql,
   SQL,
 } from 'drizzle-orm';
+import { isISO8601, isUUID } from 'class-validator';
+import { claimLedgerCreate } from '../../database/claim-ledger-create';
 import { DRIZZLE } from '../../database/database.module';
 import type { DrizzleDB, DrizzleTx } from '../../database/database.module';
 import {
@@ -58,27 +67,53 @@ export class TransactionsService {
     if (query.from) filters.push(gte(transactions.date, new Date(query.from)));
     if (query.to) filters.push(lte(transactions.date, new Date(query.to)));
 
-    const where = and(...filters);
-    const offset = (query.page - 1) * query.limit;
+    const ledger = and(...filters);
+    if (query.cursor !== undefined) {
+      const [date, id, extra] = query.cursor.split('|');
+      if (
+        extra !== undefined ||
+        !isISO8601(date, { strict: true, strictSeparator: true }) ||
+        !isUUID(id)
+      ) {
+        throw new BadRequestException('Invalid transaction cursor');
+      }
+      filters.push(
+        sql`(${transactions.date}, ${transactions.id}) < (${date}::timestamptz, ${id}::uuid)`,
+      );
+    }
 
-    const [rows, [{ total }]] = await Promise.all([
+    const page = query.cursor === undefined ? query.page : 1;
+    const [rows, counts] = await Promise.all([
       this.db
-        .select()
+        .select({
+          transaction: getTableColumns(transactions),
+          // JS Date truncates Postgres timestamps to milliseconds.
+          cursorDate: sql<string>`to_char(${transactions.date} at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"')`,
+        })
         .from(transactions)
-        .where(where)
-        .orderBy(desc(transactions.date))
-        .limit(query.limit)
-        .offset(offset),
-      this.db.select({ total: count() }).from(transactions).where(where),
+        .where(and(...filters))
+        .orderBy(desc(transactions.date), desc(transactions.id))
+        .limit(query.limit + 1)
+        .offset((page - 1) * query.limit),
+      query.cursor === undefined
+        ? this.db.select({ total: count() }).from(transactions).where(ledger)
+        : [],
     ]);
 
+    const hasMore = rows.length > query.limit;
+    if (hasMore) rows.pop();
+    const last = rows.at(-1);
+    const nextCursor =
+      hasMore && last ? `${last.cursorDate}|${last.transaction.id}` : null;
+    const total = counts[0]?.total;
     return {
-      data: rows,
+      data: rows.map(({ transaction }) => transaction),
       meta: {
-        page: query.page,
         limit: query.limit,
-        total,
-        totalPages: Math.ceil(total / query.limit),
+        nextCursor,
+        ...(total === undefined
+          ? {}
+          : { page, total, totalPages: Math.ceil(total / query.limit) }),
       },
     };
   }
@@ -93,24 +128,50 @@ export class TransactionsService {
   }
 
   async create(userId: string, dto: CreateTransactionDto) {
-    await this.assertWalletOwned(userId, dto.walletId);
-    await this.assertCategoryUsable(userId, dto.categoryId);
+    const values = {
+      userId,
+      walletId: dto.walletId,
+      categoryId: dto.categoryId,
+      title: dto.title,
+      amountKhr: dto.amountKhr,
+      type: dto.type,
+      note: dto.note ?? null,
+      date: new Date(dto.date),
+    };
 
     // Insert the transaction and move the wallet balance atomically, so the
     // ledger and the wallet's balanceKhr can never drift apart.
-    const row = await this.db.transaction(async (tx) => {
+    const { row, created } = await this.db.transaction(async (tx) => {
+      const request = dto.requestId
+        ? await claimLedgerCreate(
+            tx,
+            userId,
+            'transaction',
+            dto.requestId,
+            values,
+          )
+        : undefined;
+      if (request?.replay) {
+        const [previous] = await tx
+          .select()
+          .from(transactions)
+          .where(
+            and(
+              eq(transactions.id, request.recordId),
+              eq(transactions.userId, userId),
+            ),
+          );
+        if (!previous)
+          throw new ConflictException(
+            'This transaction was already saved and deleted',
+          );
+        return { row: previous, created: false };
+      }
+      await this.assertWalletOwned(userId, dto.walletId, tx);
+      await this.assertCategoryUsable(userId, dto.categoryId, tx);
       const [inserted] = await tx
         .insert(transactions)
-        .values({
-          userId,
-          walletId: dto.walletId,
-          categoryId: dto.categoryId,
-          title: dto.title,
-          amountKhr: dto.amountKhr,
-          type: dto.type,
-          note: dto.note,
-          date: new Date(dto.date),
-        })
+        .values({ ...values, id: request?.recordId })
         .returning();
       await this.applyToWallet(
         tx,
@@ -118,12 +179,12 @@ export class TransactionsService {
         dto.walletId,
         signedAmount(dto.type, dto.amountKhr),
       );
-      return inserted;
+      return { row: inserted, created: true };
     });
 
     // After it's committed (so the spend total includes it), alert if this
     // expense just pushed the category over its monthly budget.
-    if (dto.type === TransactionType.Expense) {
+    if (created && dto.type === TransactionType.Expense) {
       await this.maybeEmitBudgetAlert(
         userId,
         dto.categoryId,
@@ -147,15 +208,8 @@ export class TransactionsService {
     date: Date,
   ) {
     try {
-      const month = `${date.getUTCFullYear()}-${String(
-        date.getUTCMonth() + 1,
-      ).padStart(2, '0')}`;
-      const start = new Date(
-        Date.UTC(date.getUTCFullYear(), date.getUTCMonth(), 1),
-      );
-      const end = new Date(
-        Date.UTC(date.getUTCFullYear(), date.getUTCMonth() + 1, 1),
-      );
+      const month = reportingMonth(date);
+      const { start, end } = reportingMonthRange(month);
 
       const [budgetRow] = await this.db
         .select({ limitKhr: budgets.limitKhr })
@@ -203,11 +257,27 @@ export class TransactionsService {
   }
 
   async update(userId: string, id: string, dto: UpdateTransactionDto) {
-    const existing = await this.findOne(userId, id);
     if (dto.walletId) await this.assertWalletOwned(userId, dto.walletId);
     if (dto.categoryId) await this.assertCategoryUsable(userId, dto.categoryId);
 
     return this.db.transaction(async (tx) => {
+      const existing = await this.lockTransaction(tx, userId, id);
+      // Every multi-wallet operation locks in UUID order to avoid opposing
+      // edits/transfers deadlocking as they reverse and apply their effects.
+      await tx
+        .select({ id: wallets.id })
+        .from(wallets)
+        .where(
+          and(
+            eq(wallets.userId, userId),
+            or(
+              eq(wallets.id, existing.walletId),
+              eq(wallets.id, dto.walletId ?? existing.walletId),
+            ),
+          ),
+        )
+        .orderBy(asc(wallets.id))
+        .for('update');
       const [row] = await tx
         .update(transactions)
         .set({
@@ -215,7 +285,7 @@ export class TransactionsService {
           date: dto.date ? new Date(dto.date) : undefined,
           updatedAt: new Date(),
         })
-        .where(eq(transactions.id, id))
+        .where(and(eq(transactions.id, id), eq(transactions.userId, userId)))
         .returning();
 
       // Reverse the old effect, then apply the new one — handles amount, type
@@ -237,9 +307,11 @@ export class TransactionsService {
   }
 
   async remove(userId: string, id: string) {
-    const existing = await this.findOne(userId, id);
     return this.db.transaction(async (tx) => {
-      await tx.delete(transactions).where(eq(transactions.id, id));
+      const existing = await this.lockTransaction(tx, userId, id);
+      await tx
+        .delete(transactions)
+        .where(and(eq(transactions.id, id), eq(transactions.userId, userId)));
       // Reverse this transaction's effect on the wallet balance.
       await this.applyToWallet(
         tx,
@@ -249,6 +321,16 @@ export class TransactionsService {
       );
       return { success: true };
     });
+  }
+
+  private async lockTransaction(tx: DrizzleTx, userId: string, id: string) {
+    const [row] = await tx
+      .select()
+      .from(transactions)
+      .where(and(eq(transactions.id, id), eq(transactions.userId, userId)))
+      .for('update');
+    if (!row) throw new NotFoundException('Transaction not found');
+    return row;
   }
 
   /** Adds [delta] riel to a wallet's balance (delta may be negative). */
@@ -268,8 +350,12 @@ export class TransactionsService {
       .where(and(eq(wallets.id, walletId), eq(wallets.userId, userId)));
   }
 
-  private async assertWalletOwned(userId: string, walletId: string) {
-    const [row] = await this.db
+  private async assertWalletOwned(
+    userId: string,
+    walletId: string,
+    connection: DrizzleDB | DrizzleTx = this.db,
+  ) {
+    const [row] = await connection
       .select({ id: wallets.id })
       .from(wallets)
       .where(and(eq(wallets.id, walletId), eq(wallets.userId, userId)));
@@ -277,8 +363,12 @@ export class TransactionsService {
   }
 
   /** Category must be a system category or one the user owns. */
-  private async assertCategoryUsable(userId: string, categoryId: string) {
-    const [row] = await this.db
+  private async assertCategoryUsable(
+    userId: string,
+    categoryId: string,
+    connection: DrizzleDB | DrizzleTx = this.db,
+  ) {
+    const [row] = await connection
       .select({ id: categories.id })
       .from(categories)
       .where(
