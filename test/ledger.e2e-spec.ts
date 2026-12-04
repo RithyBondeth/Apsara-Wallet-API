@@ -1,4 +1,5 @@
 import { INestApplication } from '@nestjs/common';
+import { randomUUID } from 'node:crypto';
 import { App } from 'supertest/types';
 import {
   api,
@@ -231,6 +232,70 @@ describe('ledger (e2e)', () => {
       })
       .expect(201);
     expect(upsert.body.limitKhr).toBe(300_000);
+  });
+
+  it('applies concurrent retries of a transaction save only once', async () => {
+    const client = api(app, token);
+    const start = await bal(cash);
+    const payload = {
+      requestId: randomUUID(),
+      title: 'Cloud save retry',
+      walletId: cash,
+      categoryId: C.food,
+      amountKhr: 500,
+      type: 'expense',
+      date: '2026-10-01T12:00:00Z',
+    };
+    const [first, replay] = await Promise.all([
+      client.post('/transactions', payload).expect(201),
+      client.post('/transactions', payload).expect(201),
+    ]);
+    expect(replay.body.id).toBe(first.body.id);
+    expect(await bal(cash)).toBe(start - 500);
+    await client
+      .post('/transactions', { ...payload, amountKhr: 750 })
+      .expect(409);
+    await client.delete(`/transactions/${first.body.id}`).expect(200);
+    await client.post('/transactions', payload).expect(409);
+    expect(await bal(cash)).toBe(start);
+  });
+
+  it('applies transfer retries once and preserves both wallets’ transfer history', async () => {
+    const client = api(app, token);
+    const source = await client
+      .post('/wallets', {
+        name: 'Retry Source',
+        kind: 'cash',
+        balanceKhr: 1000,
+      })
+      .expect(201);
+    const target = await client
+      .post('/wallets', { name: 'Retry Target', kind: 'cash' })
+      .expect(201);
+    const fromWalletId = source.body.id as string;
+    const toWalletId = target.body.id as string;
+    const payload = {
+      requestId: randomUUID(),
+      fromWalletId,
+      toWalletId,
+      amountKhr: 1000,
+      date: '2026-10-01T12:00:00Z',
+    };
+    const [first, replay] = await Promise.all([
+      client.post('/transfers', payload).expect(201),
+      client.post('/transfers', payload).expect(201),
+    ]);
+    expect(replay.body.id).toBe(first.body.id);
+    expect(await bal(fromWalletId)).toBe(0);
+    expect(await bal(toWalletId)).toBe(1000);
+    await client.post('/transfers', { ...payload, amountKhr: 1 }).expect(409);
+    for (const walletId of [fromWalletId, toWalletId]) {
+      await client.delete(`/wallets/${walletId}`).expect(409);
+      const history = await client
+        .get(`/transfers?walletId=${walletId}`)
+        .expect(200);
+      expect(history.body).toEqual([first.body]);
+    }
   });
 
   it('recurring catch-up posts each missed occurrence once and advances nextDue', async () => {

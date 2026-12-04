@@ -53,7 +53,8 @@ describe('TransfersService.create', () => {
     await expect(service.create(USER, dto())).rejects.toThrow(
       'Insufficient balance in source wallet',
     );
-    expect(fake.transactions).toBe(0);
+    expect(fake.transactions).toBe(1);
+    expect(fake.updated(wallets)).toHaveLength(0);
   });
 
   it('allows a transfer that drains the source wallet to exactly zero', async () => {

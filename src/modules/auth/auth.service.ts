@@ -4,6 +4,7 @@ import {
   Inject,
   Injectable,
   Logger,
+  ServiceUnavailableException,
   UnauthorizedException,
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
@@ -284,6 +285,12 @@ export class AuthService {
   }
 
   async forgotPassword(email: string): Promise<IForgotPasswordResponse> {
+    const isProd = this.configService.get('NODE_ENV') === 'production';
+    if (isProd && !this.emailService.enabled) {
+      throw new ServiceUnavailableException(
+        'Password reset is temporarily unavailable',
+      );
+    }
     const [user] = await this.db
       .select({ id: users.id, email: users.email })
       .from(users)
@@ -318,7 +325,6 @@ export class AuthService {
       await this.emailService.sendPasswordReset(user.email, resetToken);
     }
 
-    const isProd = this.configService.get('NODE_ENV') === 'production';
     return {
       message:
         'If an account exists for that email, a password reset link has been sent.',

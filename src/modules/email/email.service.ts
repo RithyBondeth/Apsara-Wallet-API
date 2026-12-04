@@ -17,8 +17,10 @@ export class EmailService {
       'Apsara Wallet <onboarding@resend.dev>';
 
     this.resetUrlBase =
-      configService.get<string>('PASSWORD_RESET_URL') ??
-      'apsarawallet://reset-password?token=';
+      configService.get<string>('PASSWORD_RESET_URL')?.trim() ||
+      (configService.get('NODE_ENV') === 'production'
+        ? 'https://wallet.apsara.social/reset-password?token='
+        : 'apsarawallet://reset-password?token=');
 
     if (key) {
       this.resend = new Resend(key);

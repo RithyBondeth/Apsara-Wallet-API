@@ -5,15 +5,24 @@ import {
   Injectable,
   NotFoundException,
 } from '@nestjs/common';
-import { and, asc, count, eq, inArray, max, ne } from 'drizzle-orm';
+import { and, asc, count, eq, inArray, max, ne, or } from 'drizzle-orm';
 import { DRIZZLE } from '../../database/database.module';
 import type { DrizzleDB, DrizzleTx } from '../../database/database.module';
-import { recurringRules, transactions, wallets } from '../../database/schema';
+import {
+  recurringRules,
+  transactions,
+  transfers,
+  wallets,
+} from '../../database/schema';
 import { CreateWalletDto, UpdateWalletDto } from './dto/wallet.dto';
+import { FxService } from '../fx/fx.service';
 
 @Injectable()
 export class WalletsService {
-  constructor(@Inject(DRIZZLE) private readonly db: DrizzleDB) {}
+  constructor(
+    @Inject(DRIZZLE) private readonly db: DrizzleDB,
+    private readonly fx: FxService,
+  ) {}
 
   list(userId: string) {
     return (
@@ -29,10 +38,16 @@ export class WalletsService {
 
   async summary(userId: string) {
     const rows = await this.list(userId);
+    const { khrPerUsd } = await this.fx.getRates();
+    const totalBalanceKhr = rows.reduce((sum, w) => sum + w.balanceKhr, 0);
     return {
-      totalBalanceKhr: rows.reduce((sum, w) => sum + w.balanceKhr, 0),
-      totalBalanceUsd: rows.reduce((sum, w) => sum + w.balanceUsd, 0),
-      wallets: rows,
+      totalBalanceKhr,
+      totalBalanceUsd: totalBalanceKhr / khrPerUsd,
+      khrPerUsd,
+      wallets: rows.map((w) => ({
+        ...w,
+        balanceUsd: w.balanceKhr / khrPerUsd,
+      })),
     };
   }
 
@@ -121,7 +136,32 @@ export class WalletsService {
         'This wallet is used by a recurring rule. Change or delete it first.',
       );
     }
-    await this.db.delete(wallets).where(eq(wallets.id, id));
+    const [transfer] = await this.db
+      .select({ id: transfers.id })
+      .from(transfers)
+      .where(or(eq(transfers.fromWalletId, id), eq(transfers.toWalletId, id)))
+      .limit(1);
+    if (transfer) {
+      throw new ConflictException(
+        'This wallet has transfer history and cannot be deleted',
+      );
+    }
+    try {
+      await this.db
+        .delete(wallets)
+        .where(and(eq(wallets.id, id), eq(wallets.userId, userId)));
+    } catch (error) {
+      // A ledger write may have committed after the checks above.
+      if (
+        error instanceof Error &&
+        (error.cause as { code?: string })?.code === '23503'
+      ) {
+        throw new ConflictException(
+          'This wallet is still linked to ledger records',
+        );
+      }
+      throw error;
+    }
     return { success: true };
   }
 

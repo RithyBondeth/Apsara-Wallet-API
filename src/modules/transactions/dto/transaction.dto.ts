@@ -1,4 +1,9 @@
-import { ApiProperty, ApiPropertyOptional, PartialType } from '@nestjs/swagger';
+import {
+  ApiProperty,
+  ApiPropertyOptional,
+  OmitType,
+  PartialType,
+} from '@nestjs/swagger';
 import { Type } from 'class-transformer';
 import {
   IsEnum,
@@ -7,6 +12,7 @@ import {
   IsOptional,
   IsString,
   IsUUID,
+  Matches,
   Max,
   Min,
   MinLength,
@@ -54,9 +60,19 @@ export class CreateTransactionDto {
   @IsString()
   @MaxLength(500)
   note?: string;
+
+  @ApiPropertyOptional({
+    format: 'uuid',
+    description: 'Stable ID for save retries',
+  })
+  @IsOptional()
+  @IsUUID()
+  requestId?: string;
 }
 
-export class UpdateTransactionDto extends PartialType(CreateTransactionDto) {}
+export class UpdateTransactionDto extends PartialType(
+  OmitType(CreateTransactionDto, ['requestId'] as const),
+) {}
 
 export class ListTransactionsQuery {
   @ApiPropertyOptional({ enum: TransactionType })
@@ -83,6 +99,16 @@ export class ListTransactionsQuery {
   @IsOptional()
   @IsISO8601()
   to?: string;
+
+  @ApiPropertyOptional({
+    description: 'Continue from the previous page’s nextCursor',
+  })
+  @IsOptional()
+  @IsString()
+  @Matches(
+    /^(?!0000)\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{6}Z\|[\da-f-]{36}$/i,
+  )
+  cursor?: string;
 
   @ApiPropertyOptional({ default: 1, minimum: 1 })
   @IsOptional()

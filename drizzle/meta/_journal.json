@@ -71,6 +71,20 @@
       "when": 1796089886159,
       "tag": "0009_social-auth",
       "breakpoints": true
+    },
+    {
+      "idx": 10,
+      "version": "7",
+      "when": 1796176129062,
+      "tag": "0010_recurring-anchor-day",
+      "breakpoints": true
+    },
+    {
+      "idx": 11,
+      "version": "7",
+      "when": 1796351218095,
+      "tag": "0011_ledger-create-retries",
+      "breakpoints": true
     }
   ]
 }

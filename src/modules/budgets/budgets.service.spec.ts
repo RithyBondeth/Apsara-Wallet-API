@@ -41,7 +41,7 @@ describe('BudgetsService', () => {
       expect(typeof res.budgets[0].spentKhr).toBe('number');
     });
 
-    it('sums expenses over the month as a half-open UTC range', async () => {
+    it('sums expenses over the month as a half-open Cambodia calendar range', async () => {
       fake.onSelect(budgets, []);
       fake.onSelect(transactions, []);
 
@@ -54,12 +54,12 @@ describe('BudgetsService', () => {
       expect(spendQuery.params).toEqual([
         USER,
         'expense',
-        '2024-02-01T00:00:00.000Z',
-        '2024-03-01T00:00:00.000Z',
+        '2024-01-31T17:00:00.000Z',
+        '2024-02-29T17:00:00.000Z',
       ]);
     });
 
-    it('defaults to the current UTC month', async () => {
+    it('defaults to the current Cambodia month', async () => {
       jest.useFakeTimers().setSystemTime(new Date('2024-12-31T23:30:00Z'));
       try {
         fake.onSelect(budgets, []);
@@ -67,12 +67,12 @@ describe('BudgetsService', () => {
 
         const res = await service.list(USER);
 
-        expect(res.month).toBe('2024-12');
+        expect(res.month).toBe('2025-01');
         expect(fake.selected(transactions)[0].params).toEqual([
           USER,
           'expense',
-          '2024-12-01T00:00:00.000Z',
-          '2025-01-01T00:00:00.000Z',
+          '2024-12-31T17:00:00.000Z',
+          '2025-01-31T17:00:00.000Z',
         ]);
       } finally {
         jest.useRealTimers();
